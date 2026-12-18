@@ -404,6 +404,15 @@ body.over .stage{outline:2px dashed var(--accent);outline-offset:-6px}
             </select>
           </div>
         </div>
+        <div class="field">
+          <label for="compress">Compressão</label>
+          <select id="compress">
+            <option value="off">Normal</option>
+            <option value="smart">Inteligente (como o TinyPNG)</option>
+            <option value="max">Máxima</option>
+          </select>
+          <p class="hint" id="compressHint" hidden></p>
+        </div>
         <div class="field" id="qualityField">
           <div class="row"><label for="quality">Qualidade</label><output id="qualityOut"></output></div>
           <input type="range" id="quality" min="40" max="100" step="1">
@@ -459,7 +468,7 @@ body.over .stage{outline:2px dashed var(--accent);outline-offset:-6px}
 (() => {
 const $ = id => document.getElementById(id);
 const LS = 'carimbo.v1';
-const S = {size:18, base:'min', margin:4, opacity:100, x:1, y:1, fmt:'jpg', quality:90, maxSide:'0', suffix:'-logo', blend:'source-over', tint:'orig', tintColor:'#e4002b', sat:100, shadow:0, shBlur:15, shDist:4, shColor:'black', shHex:'#1e3a8a', rot:0, flip:false, cL:0, cT:0, cR:0, cB:0, shape:'none'};
+const S = {size:18, base:'min', margin:4, opacity:100, x:1, y:1, fmt:'jpg', quality:90, maxSide:'0', suffix:'-logo', blend:'source-over', tint:'orig', tintColor:'#e4002b', sat:100, shadow:0, shBlur:15, shDist:4, shColor:'black', shHex:'#1e3a8a', rot:0, flip:false, cL:0, cT:0, cR:0, cB:0, shape:'none', compress:'off'};
 const DEF = {...S};
 const clean = o => { const r = {}; for (const k in DEF) if (o && typeof o[k] === typeof DEF[k]) r[k] = o[k]; return r; };
 let items = [], cur = 0, curBmp = null, curRaw = null, curFor = null, baseCv = null, logo = null, busy = false, uid = 0;
@@ -776,7 +785,12 @@ function syncUI() {
   $('blend').value = S.blend; $('tint').value = S.tint; $('tintColor').value = S.tintColor;
   $('tintColorField').hidden = S.tint !== 'custom'; $('satField').hidden = S.tint !== 'orig';
   if (document.activeElement !== $('suffix')) $('suffix').value = S.suffix;
-  $('qualityField').hidden = S.fmt === 'png';
+  $('compress').value = S.compress;
+  const ch = {png: S.compress === 'max' ? 'PNG com até 64 cores. Arquivo bem menor; gradientes podem mostrar faixas.' : 'PNG com até 256 cores, como o TinyPNG. Mantém a transparência.',
+    lossy: S.compress === 'max' ? 'Qualidade fixa em 60%. Arquivo bem menor; detalhes finos podem perder nitidez.' : 'Qualidade ajustada para cerca de 78%: bem menor, sem diferença visível na maioria das fotos.'};
+  $('compressHint').hidden = S.compress === 'off';
+  $('compressHint').textContent = S.fmt === 'png' ? ch.png : S.fmt === 'orig' ? 'Cada foto é compactada conforme o seu formato original.' : ch.lossy;
+  $('qualityField').hidden = S.fmt === 'png' || S.compress !== 'off';
   const info = $('info'); info.textContent = '';
   if (it) {
     const b = document.createElement('b'); b.textContent = (cur + 1) + ' / ' + n;
@@ -921,7 +935,7 @@ function loadLogoFile(f) {
 }
 
 for (const k of ['size', 'margin', 'opacity', 'quality', 'sat', 'shadow', 'shBlur', 'shDist']) $(k).addEventListener('input', e => { S[k] = +e.target.value; if (k === 'sat') prepLogo(); persist(); syncUI(); draw(); });
-for (const k of ['base', 'fmt', 'maxSide', 'blend', 'tint', 'shColor']) $(k).addEventListener('change', e => { S[k] = e.target.value; if (k === 'tint') prepLogo(); persist(); syncUI(); draw(); });
+for (const k of ['base', 'fmt', 'maxSide', 'blend', 'tint', 'shColor', 'compress']) $(k).addEventListener('change', e => { S[k] = e.target.value; if (k === 'tint') prepLogo(); persist(); syncUI(); draw(); });
 $('tintColor').addEventListener('input', e => { S.tintColor = e.target.value; prepLogo(); persist(); draw(); });
 $('shHex').addEventListener('input', e => { S.shHex = e.target.value; persist(); draw(); });
 $('suffix').addEventListener('input', e => { S.suffix = e.target.value.replace(/[\\/:*?"<>|]/g, ''); persist(); });
@@ -1047,6 +1061,99 @@ let rT; addEventListener('resize', () => { clearTimeout(rT); rT = setTimeout(fit
 
 /* ---------- exportação ---------- */
 function setStatus(t, cls) { const s = $('status'); s.textContent = t; s.className = 'status' + (cls ? ' ' + cls : ''); $('follow').hidden = true; }
+/* ---------- compressão inteligente, no estilo do TinyPNG ----------
+   JPG e WebP: qualidade menor escolhida para o arquivo encolher sem estragar a imagem.
+   PNG: redução para até 256 cores (paleta indexada, com transparência e dithering) e gravação de um PNG indexado. */
+const fmtSize = n => n < 1048576 ? Math.max(1, Math.round(n / 1024)) + ' KB' : (n / 1048576).toFixed(1).replace('.', ',') + ' MB';
+const pctText = (was, now) => (now <= was ? '−' + Math.round((1 - now / was) * 100) : '+' + Math.round((now / was - 1) * 100)) + '%';
+const toBlob = (c, mime, q) => new Promise(r => c.toBlob(r, mime, q));
+function quantize(data, W, H, maxColors) {
+  let alpha = false;
+  for (let i = 3; i < data.length; i += 4) if (data[i] < 255) { alpha = true; break; }
+  const ab = alpha ? 3 : 0, size = 1 << (15 + ab);
+  const key = (r, g, b, a) => ((r >> 3) << (10 + ab)) | ((g >> 3) << (5 + ab)) | ((b >> 3) << ab) | (alpha ? a >> 5 : 0);
+  const cnt = new Uint32Array(size), sr = new Float64Array(size), sg = new Float64Array(size), sb = new Float64Array(size), sa = new Float64Array(size);
+  for (let i = 0; i < data.length; i += 4) { const k = key(data[i], data[i + 1], data[i + 2], data[i + 3]); cnt[k]++; sr[k] += data[i]; sg[k] += data[i + 1]; sb[k] += data[i + 2]; sa[k] += data[i + 3]; }
+  const ents = []; for (let k = 0; k < size; k++) if (cnt[k]) ents.push(k);
+  const mean = (k, c) => (c === 0 ? sr : c === 1 ? sg : c === 2 ? sb : sa)[k] / cnt[k];
+  const mk = keys => {
+    let px = 0, lo = [255, 255, 255, 255], hi = [0, 0, 0, 0];
+    for (const k of keys) { px += cnt[k]; for (let c = 0; c < 4; c++) { const v = mean(k, c); if (v < lo[c]) lo[c] = v; if (v > hi[c]) hi[c] = v; } }
+    let ch = 0, best = -1; for (let c = 0; c < 4; c++) { const r = (hi[c] - lo[c]) * (c === 3 ? 1.5 : c === 1 ? 1.2 : 1); if (r > best) { best = r; ch = c; } }
+    return {keys, px, ch, rng: best};
+  };
+  const boxes = [mk(ents)];
+  while (boxes.length < maxColors) {
+    let bi = -1, bs = 0;
+    boxes.forEach((b, i) => { const s = b.keys.length > 1 ? b.px * (b.rng + 1) : 0; if (s > bs) { bs = s; bi = i; } });
+    if (bi < 0) break;
+    const b = boxes[bi], ch = b.ch;
+    b.keys.sort((p, q) => mean(p, ch) - mean(q, ch));
+    let acc = 0, cut = 0; for (; cut < b.keys.length - 1; cut++) { acc += cnt[b.keys[cut]]; if (acc * 2 >= b.px) break; }
+    boxes.splice(bi, 1, mk(b.keys.slice(0, cut + 1)), mk(b.keys.slice(cut + 1)));
+  }
+  const n = boxes.length, pal = new Uint8Array(n * 4);
+  boxes.forEach((b, i) => { let r = 0, g = 0, bl = 0, a = 0, t = 0; for (const k of b.keys) { r += sr[k]; g += sg[k]; bl += sb[k]; a += sa[k]; t += cnt[k]; } pal[i * 4] = r / t; pal[i * 4 + 1] = g / t; pal[i * 4 + 2] = bl / t; pal[i * 4 + 3] = alpha ? a / t : 255; });
+  const lut = new Int16Array(size).fill(-1);
+  const nearest = (r, g, b, a) => {
+    let bi = 0, bd = Infinity;
+    for (let i = 0; i < n; i++) { const dr = r - pal[i * 4], dg = g - pal[i * 4 + 1], db = b - pal[i * 4 + 2], da = a - pal[i * 4 + 3], d = dr * dr * 2 + dg * dg * 4 + db * db * 3 + (alpha ? da * da * 3 : 0); if (d < bd) { bd = d; bi = i; } }
+    return bi;
+  };
+  const idx = new Uint8Array(W * H), clamp8 = v => v < 0 ? 0 : v > 255 ? 255 : v, FS = .8;
+  let e0 = new Float32Array((W + 2) * 3), e1 = new Float32Array((W + 2) * 3);
+  for (let y = 0; y < H; y++) {
+    e1.fill(0);
+    for (let x = 0; x < W; x++) {
+      const p = (y * W + x) * 4, o = (x + 1) * 3;
+      const r = clamp8(data[p] + e0[o]), g = clamp8(data[p + 1] + e0[o + 1]), b = clamp8(data[p + 2] + e0[o + 2]), a = data[p + 3];
+      const k = key(r | 0, g | 0, b | 0, a);
+      let i = lut[k]; if (i < 0) i = lut[k] = nearest(r, g, b, a);
+      idx[y * W + x] = i;
+      if (a === 0) continue;
+      const er = (r - pal[i * 4]) * FS, eg = (g - pal[i * 4 + 1]) * FS, eb = (b - pal[i * 4 + 2]) * FS;
+      e0[o + 3] += er * 7 / 16; e0[o + 4] += eg * 7 / 16; e0[o + 5] += eb * 7 / 16;
+      e1[o - 3] += er * 3 / 16; e1[o - 2] += eg * 3 / 16; e1[o - 1] += eb * 3 / 16;
+      e1[o] += er * 5 / 16; e1[o + 1] += eg * 5 / 16; e1[o + 2] += eb * 5 / 16;
+      e1[o + 3] += er / 16; e1[o + 4] += eg / 16; e1[o + 5] += eb / 16;
+    }
+    const t = e0; e0 = e1; e1 = t;
+  }
+  return {idx, pal, n, alpha};
+}
+async function deflate(u8) {
+  const cs = new CompressionStream('deflate'), w = cs.writable.getWriter();
+  w.write(u8); w.close();
+  return new Uint8Array(await new Response(cs.readable).arrayBuffer());
+}
+function pngChunk(type, data) {
+  const out = new Uint8Array(12 + data.length), dv = new DataView(out.buffer);
+  dv.setUint32(0, data.length); for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8); dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+  return out;
+}
+async function pngSmart(c, colors) {
+  const W = c.width, H = c.height, q = quantize(c.getContext('2d').getImageData(0, 0, W, H).data, W, H, colors);
+  const raw = new Uint8Array((W + 1) * H);
+  for (let y = 0; y < H; y++) raw.set(q.idx.subarray(y * W, (y + 1) * W), y * (W + 1) + 1);
+  const ihdr = new Uint8Array(13), dv = new DataView(ihdr.buffer);
+  dv.setUint32(0, W); dv.setUint32(4, H); ihdr[8] = 8; ihdr[9] = 3;
+  const plte = new Uint8Array(q.n * 3), trns = new Uint8Array(q.n); let lastA = -1;
+  for (let i = 0; i < q.n; i++) { plte[i * 3] = q.pal[i * 4]; plte[i * 3 + 1] = q.pal[i * 4 + 1]; plte[i * 3 + 2] = q.pal[i * 4 + 2]; trns[i] = q.pal[i * 4 + 3]; if (trns[i] < 255) lastA = i; }
+  const parts = [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk('IHDR', ihdr), pngChunk('PLTE', plte)];
+  if (lastA >= 0) parts.push(pngChunk('tRNS', trns.subarray(0, lastA + 1)));
+  parts.push(pngChunk('IDAT', await deflate(raw)), pngChunk('IEND', new Uint8Array(0)));
+  return new Blob(parts, {type: 'image/png'});
+}
+async function encodeOut(c, t) {
+  if (S.compress !== 'off') {
+    if (t.ext === 'png' && typeof CompressionStream === 'function') {
+      try { return await pngSmart(c, S.compress === 'max' ? 64 : 256); } catch { /* cai no PNG comum */ }
+    }
+    if (t.ext !== 'png') return toBlob(c, t.mime, S.compress === 'max' ? .6 : .78);
+  }
+  return toBlob(c, t.mime, S.quality / 100);
+}
 function outType(it) {
   let f = S.fmt;
   if (f === 'orig') f = /png/.test(it.file.type) ? 'png' : /webp/.test(it.file.type) ? 'webp' : 'jpg';
@@ -1065,7 +1172,7 @@ async function renderOut(it, bmpIn) {
     x.drawImage(bmp, 0, 0, W, H);
     drawMarks(x, W, H, it.marks);
     stamp(x, W, H, posOf(it));
-    const blob = await new Promise(r => c.toBlob(r, t.mime, S.quality / 100));
+    const blob = await encodeOut(c, t);
     c.width = c.height = 0;
     if (!blob) throw new Error('toBlob');
     return {blob, ext: blob.type === t.mime ? t.ext : 'png'};
@@ -1128,20 +1235,21 @@ async function run(fn) {
 $('exportOne').addEventListener('click', () => run(async () => {
   const it = items[cur]; setStatus('Gerando…');
   const o = await renderOut(it, curFor === it.id ? curBmp : null);
-  report(await saveFile(stem(it.name) + S.suffix + '.' + o.ext, o.blob), 'Foto salva.', true);
+  report(await saveFile(stem(it.name) + S.suffix + '.' + o.ext, o.blob), 'Foto salva: ' + fmtSize(o.blob.size) + ' (original: ' + fmtSize(it.file.size) + ', ' + pctText(it.file.size, o.blob.size) + ').', true);
 }));
 $('exportAll').addEventListener('click', () => run(async () => {
   const list = items.filter(x => !x.err), zip = [], used = new Set(), prog = $('prog');
   prog.hidden = false; prog.max = list.length; prog.value = 0;
-  let fail = 0;
+  let fail = 0, tot0 = 0, tot1 = 0;
   for (let i = 0; i < list.length; i++) {
-    setStatus('Aplicando a logo: ' + (i + 1) + ' de ' + list.length + '…');
+    setStatus((S.compress !== 'off' ? 'Aplicando a logo e compactando: ' : 'Aplicando a logo: ') + (i + 1) + ' de ' + list.length + '…');
     try {
       const o = await renderOut(list[i]);
       let name = stem(list[i].name) + S.suffix, n = name, k = 2;
       while (used.has((n + '.' + o.ext).toLowerCase())) n = name + '-' + k++;
       used.add((n + '.' + o.ext).toLowerCase());
       zip.push({name: n + '.' + o.ext, data: new Uint8Array(await o.blob.arrayBuffer())});
+      tot0 += list[i].file.size; tot1 += o.blob.size;
     } catch { fail++; }
     prog.value = i + 1;
     await new Promise(r => setTimeout(r));
@@ -1150,7 +1258,7 @@ $('exportAll').addEventListener('click', () => run(async () => {
   setStatus('Montando o .zip…');
   const blob = makeZip(zip);
   const done = list.length - fail;
-  report(await saveFile('fotos-com-logo.zip', blob), done + (done === 1 ? ' foto exportada.' : ' fotos exportadas.') + (fail ? ' ' + fail + ' não puderam ser abertas.' : ''), true);
+  report(await saveFile('fotos-com-logo.zip', blob), done + (done === 1 ? ' foto exportada: ' : ' fotos exportadas: ') + fmtSize(tot1) + ' no total (originais: ' + fmtSize(tot0) + ', ' + pctText(tot0, tot1) + ').' + (fail ? ' ' + fail + ' não puderam ser abertas.' : ''), true);
 }));
 
 /* ---------- predefinições ---------- */
